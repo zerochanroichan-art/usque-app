@@ -64,7 +64,7 @@ def verify_elf(data: bytes, abi: str, core: bool = False) -> None:
         raise ValueError(f"Wrong ELF class for {abi}")
     header_format = "<HHIIIIIHHHHHH" if elf_class == 1 else "<HHIQQQIHHHHHH"
     header = struct.unpack_from(header_format, data, 16)
-    if header[1] != machine or header[0] != 3:
+    if header[1] != machine or header[0] not in ((2, 3) if core else (3,)):
         raise ValueError(f"Wrong ELF machine or shared-object type for {abi}")
     program_offset, section_offset = header[4:6]
     program_stride, program_count, section_stride, section_count, names_index = header[8:13]
