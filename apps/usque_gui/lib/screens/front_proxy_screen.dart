@@ -41,6 +41,7 @@ const String _kAutoUpdateHours = 'mono_front_auto_update_hours';
 const String _kLastSubUpdate = 'mono_front_last_sub_update';
 const String _kAutoFailover = 'mono_front_auto_failover';
 const String _kSessionLog = 'mono_front_session_log';
+const String _kBuff = 'mono_front_buff';
 
 /// 前置核心进程持有者（静态，离开页面再回来仍能看到真实状态）。
 abstract final class _FrontCoreProcess {
@@ -57,7 +58,7 @@ abstract final class _FrontCoreProcess {
 
   static bool get running => process != null || _androidRunning;
 
-  static Future<String> start(FrontNode node, CoreKind kind, DnsPreset dns) async {
+  static Future<String> start(FrontNode node, CoreKind kind, DnsPreset dns, [BuffSettings buff = const BuffSettings()]) async {
     await stop(silent: true);
     if (Platform.isAndroid) {
       // 安卓：核心以 jniLibs 可执行文件打包（libsingbox.so / libxray.so），
@@ -66,7 +67,7 @@ abstract final class _FrontCoreProcess {
         final outcome = await _androidChannel
             .invokeMapMethod<String, Object?>('start', <String, Object?>{
               'core': kind.name,
-              'config': frontCoreConfigJson(node, kind, dns: dns),
+              'config': frontCoreConfigJson(node, kind, dns: dns, buff: buff),
             });
         _androidRunning = outcome?['running'] == true;
         message = '${outcome?['message'] ?? '核心未启动：安卓通道无返回'}';
@@ -75,7 +76,7 @@ abstract final class _FrontCoreProcess {
           final retry = await _androidChannel
               .invokeMapMethod<String, Object?>('start', <String, Object?>{
                 'core': kind.name,
-                'config': frontCoreConfigJsonMinimal(node, kind, dns: dns),
+                'config': frontCoreConfigJsonMinimal(node, kind, dns: dns, buff: buff),
               });
           if (retry?['running'] == true) {
             _androidRunning = true;
@@ -109,7 +110,7 @@ abstract final class _FrontCoreProcess {
       '${Directory.systemTemp.path}${Platform.pathSeparator}mono_front_core.json',
     );
     try {
-      await configFile.writeAsString(frontCoreConfigJson(node, kind, dns: dns));
+      await configFile.writeAsString(frontCoreConfigJson(node, kind, dns: dns, buff: buff));
     } on Object catch (error) {
       message = '核心未启动：写临时配置失败（$error）';
       return message;
@@ -250,6 +251,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
   int _autoUpdateHours = 0;
   bool _autoFailover = false;
   List<String> _sessionLog = <String>[];
+  BuffSettings _buff = const BuffSettings();
   String _transportFilter = 'all'; // all/tcp/ws/grpc/httpupgrade/xhttp/h2/kcp/quic/udp
   Timer? _failoverTimer;
 
@@ -311,6 +313,11 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
       _defaultCore =
           CoreKind.fromName(prefs.getString(_kDefaultCore)) ?? CoreKind.singBox;
       _dnsPreset = dnsPresetById(prefs.getString(_kDnsPreset));
+      try {
+        _buff = BuffSettings.fromJson(jsonDecode(prefs.getString(_kBuff) ?? 'null'));
+      } on Object { _buff = const BuffSettings(); }
+      if (_buff.coreChoice == 'xray') _defaultCore = CoreKind.xray;
+      if (_buff.coreChoice == 'singBox') _defaultCore = CoreKind.singBox;
       _loaded = true;
       _favorites.addAll(prefs.getStringList(_kFavorites) ?? const <String>[]);
       _autoUpdateHours = prefs.getInt(_kAutoUpdateHours) ?? 0;
@@ -365,6 +372,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
     await prefs.setBool(_kAutoFailover, _autoFailover);
     await prefs.setStringList(_kSessionLog, _sessionLog);
     await prefs.setString(_kLatencyHistory, jsonEncode(_history));
+    await prefs.setString(_kBuff, jsonEncode(_buff.toJson()));
   }
 
   void _setNotice(String? notice) {
@@ -575,7 +583,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
       setState(() { _busy = false; _enabled = false; _notice = '传输组合无效：$invalid'; });
       return;
     }
-    final message = await _FrontCoreProcess.start(node, kind, _dnsPreset);
+    final message = await _FrontCoreProcess.start(node, kind, _dnsPreset, _buff);
     if (mounted) {
       setState(() {
         _busy = false;
@@ -598,6 +606,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
       node,
       routeCore(node, _defaultCore),
       _dnsPreset,
+      _buff,
     );
     _setNotice(message);
   }
@@ -613,7 +622,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
   void _armFailover() {
     _failoverTimer?.cancel();
     if (!_autoFailover) return;
-    _failoverTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+    _failoverTimer = Timer.periodic(Duration(seconds: _buff.reconnect == 'aggressive' ? 20 : _buff.reconnect == 'off' ? 300 : 60), (_) async {
       if (!_enabled || _topology == 'direct' || _busy) return;
       final node = _selected;
       if (node == null || node.protocol.isUdpNative) return;
@@ -697,7 +706,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
     if (_topology == 'front_open' && !isTcp) {
       final node = _selected;
       if (node == null) { _setNotice('先选机场节点'); return; }
-      final relay = buildOpenVpnUdpRelay(node, raw, dohUrl: _dnsPreset.dohUrl);
+      final relay = buildOpenVpnUdpRelay(node, raw, dohUrl: _dnsPreset.dohUrl, buff: _buff);
       if (relay == null) {
         _setNotice('UDP 中继生成失败：配置缺 remote 或节点为 WireGuard');
         return;
@@ -709,7 +718,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
     } else {
       if (_topology == 'front_open') await _setEnabled(true);
       final port = _topology == 'warp_open' ? 1080 : frontCoreListenPort;
-      config = buildOpenVpnFrontConfig(raw, proxyPort: port);
+      config = buildOpenVpnFrontConfig(raw, proxyPort: port, buff: _buff);
     }
     final result = await widget.controller.chainProfile(<String, Object?>{
       'action': 'import',
@@ -768,6 +777,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
       'dns': _dnsPreset.id,
       'default_core': _defaultCore.name,
       'favorites': _favorites.toList(),
+      'buff': _buff.toJson(),
       'nodes': <Object?>[for (final n in _nodes) n.toJson()],
     };
     await Clipboard.setData(ClipboardData(text: jsonEncode(data)));
@@ -795,6 +805,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
         _topology = '${decoded['topology'] ?? 'direct'}';
         _dnsPreset = dnsPresetById(decoded['dns'] as String?);
         _defaultCore = CoreKind.fromName(decoded['default_core'] as String?) ?? CoreKind.singBox;
+        _buff = BuffSettings.fromJson(decoded['buff']);
         _favorites
           ..clear()
           ..addAll(<String>[for (final e in (decoded['favorites'] as List? ?? const <Object?>[])) '$e']);
@@ -821,9 +832,67 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
       lines.add('节点 未选');
     }
     lines.add('DNS ${_dnsPreset.name} DoH ${_dnsPreset.dohUrl}');
+    lines.add('Buff 预设 ${_buff.preset} 核心 ${_buff.coreChoice} 分片 ${_buff.tlsFragment} Mux ${_buff.mux}');
     lines.add('WARP ${widget.controller.snapshot.isConnected ? '已连接' : '未连接'}');
     await Clipboard.setData(ClipboardData(text: lines.join('\n')));
     _setNotice('诊断完成并已复制：\n${lines.join('\n')}');
+  }
+
+  /// Buff 变更统一入口：手动改变自定义，保存，运行中重启核心生效；
+  /// Kill Switch 同步到全局 profile（与设置页同一个开关）。
+  void _applyBuff(BuffSettings next, {bool preset = false}) {
+    setState(() {
+      _buff = preset ? next : next.copyWith(preset: 'custom');
+      if (_buff.coreChoice == 'xray') _defaultCore = CoreKind.xray;
+      if (_buff.coreChoice == 'singBox') _defaultCore = CoreKind.singBox;
+    });
+    unawaited(_save());
+    _armFailover();
+    unawaited(_restartIfRunning());
+    if (_buff.killSwitch != widget.controller.activeProfile.killSwitch &&
+        !widget.controller.networkShortcutsLocked) {
+      unawaited(widget.controller.saveNetwork(
+        widget.controller.activeProfile.copyWith(killSwitch: _buff.killSwitch),
+        changedFields: const <String>['kill_switch'],
+      ));
+    }
+  }
+
+  Widget _buffSwitch(String title, String? subtitle, bool value,
+      ValueChanged<bool>? onChanged) {
+    return SwitchListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      title: Text(title),
+      subtitle: subtitle == null ? null : Text(subtitle),
+      value: value,
+      onChanged: onChanged == null
+          ? null
+          : (v) => onChanged(v),
+    );
+  }
+
+  Widget _buffChips<T>(String title, List<(T, String)> options, T current,
+      ValueChanged<T> onPick) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(width: 92, child: Padding(
+            padding: const EdgeInsets.only(top: 8), child: Text(title))),
+          Expanded(child: Wrap(spacing: 6, runSpacing: 6, children: <Widget>[
+            for (final o in options)
+              ChoiceChip(
+                visualDensity: VisualDensity.compact,
+                label: Text(o.$2),
+                selected: current == o.$1,
+                onSelected: (_) => onPick(o.$1),
+              ),
+          ])),
+        ],
+      ),
+    );
   }
 
   @override
@@ -1087,7 +1156,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                             final raw = _ovpnController.text.trim();
                             if (raw.isEmpty) { _setNotice('先粘贴 .ovpn 内容'); return; }
                             final port = _topology == 'warp_open' ? 1080 : frontCoreListenPort;
-                            final out = buildOpenVpnFrontConfig(raw, proxyPort: port);
+                            final out = buildOpenVpnFrontConfig(raw, proxyPort: port, buff: _buff);
                             Clipboard.setData(ClipboardData(text: out));
                             _setNotice(openVpnIsTcp(raw)
                               ? '已生成并复制：经 127.0.0.1:$port 前置拨号（含 tcp-nodelay/缓冲/mssfix/重连优化）'
@@ -1164,6 +1233,207 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                   ],
                 ),
                 ContentGroup(
+                  title: '保障 Buff',
+                  hint: '能叠的都叠；冲突项单选互斥，不支持当前节点/核心的自动跳过并在下方提示。改动即保存，运行中自动重启核心生效。',
+                  children: <Widget>[
+                    ContentSection(padding: RowInsets.row, children: <Widget>[
+                      Wrap(spacing: 6, runSpacing: 6, children: <Widget>[
+                        for (final preset in buffPresets)
+                          ChoiceChip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text(preset.$2),
+                            selected: _buff.preset == preset.$1,
+                            onSelected: preset.$1 == 'custom'
+                                ? null
+                                : (_) => _applyBuff(
+                                    buffPreset(preset.$1)
+                                        .copyWith(coreChoice: _buff.coreChoice),
+                                    preset: true),
+                          ),
+                      ]),
+                      if (selected != null)
+                        for (final warning in buffConflicts(
+                            selected, routeCore(selected, _defaultCore), _buff))
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text('⚠ $warning',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.error)),
+                          ),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('核心 / TCP'),
+                        children: <Widget>[
+                          _buffChips<String>('核心', const <(String, String)>[
+                            ('auto', '自动'), ('singBox', 'sing-box'),
+                            ('xray', 'Xray'),
+                          ], _buff.coreChoice,
+                              (v) => _applyBuff(_buff.copyWith(coreChoice: v))),
+                          _buffSwitch('TCP NoDelay', 'OpenVPN TCP 直写；核心默认开启',
+                              _buff.tcpNoDelay,
+                              (v) => _applyBuff(_buff.copyWith(tcpNoDelay: v))),
+                          _buffSwitch('TCP Fast Open', '双核心 sockopt/dial',
+                              _buff.tcpFastOpen,
+                              (v) => _applyBuff(_buff.copyWith(tcpFastOpen: v))),
+                          _buffSwitch('多路径 MPTCP', '需服务端/系统支持，否则无效果',
+                              _buff.tcpMultiPath,
+                              (v) => _applyBuff(_buff.copyWith(tcpMultiPath: v))),
+                          _buffChips<String>('拥塞控制', const <(String, String)>[
+                            ('', '系统默认'), ('bbr', 'BBR'),
+                            ('cubic', 'Cubic'), ('reno', 'Reno'),
+                          ], _buff.congestion,
+                              (v) => _applyBuff(_buff.copyWith(congestion: v))),
+                          _buffChips<int>('MTU/MSS', const <(int, String)>[
+                            (0, '自动'), (1400, '1400'), (1280, '1280'),
+                            (1200, '1200'),
+                          ], _buff.mtu,
+                              (v) => _applyBuff(_buff.copyWith(mtu: v))),
+                          _buffChips<String>('保活', const <(String, String)>[
+                            ('off', '关/长'), ('normal', '正常'),
+                            ('aggressive', '激进'),
+                          ], _buff.keepalive,
+                              (v) => _applyBuff(_buff.copyWith(keepalive: v))),
+                          _buffChips<String>('重连/转移', const <(String, String)>[
+                            ('off', '关'), ('normal', '正常'),
+                            ('aggressive', '激进'),
+                          ], _buff.reconnect,
+                              (v) => _applyBuff(_buff.copyWith(reconnect: v))),
+                          _buffSwitch('双栈竞速 Happy Eyeballs', 'Xray 竞速 / sing-box 回退延迟',
+                              _buff.happyEyeballs,
+                              (v) => _applyBuff(_buff.copyWith(happyEyeballs: v))),
+                          _buffSwitch('双 DNS 并行/备用', '第二家 DoH 竞速备用',
+                              _buff.dnsRace,
+                              (v) => _applyBuff(_buff.copyWith(dnsRace: v))),
+                          _buffSwitch('Mux 多路复用', '与 Vision/XHTTP 冲突时自动跳过',
+                              _buff.mux,
+                              (v) => _applyBuff(_buff.copyWith(mux: v))),
+                          if (_buff.mux)
+                            _buffChips<String>('Mux 协议', const <(String, String)>[
+                              ('h2mux', 'h2mux'), ('smux', 'smux'),
+                              ('yamux', 'yamux'),
+                            ], _buff.muxProtocol,
+                                (v) => _applyBuff(_buff.copyWith(muxProtocol: v))),
+                        ],
+                      ),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('抗封锁'),
+                        children: <Widget>[
+                          _buffChips<String>('TLS 分片', const <(String, String)>[
+                            ('off', '关'), ('light', '轻'), ('strong', '强'),
+                          ], _buff.tlsFragment,
+                              (v) => _applyBuff(_buff.copyWith(tlsFragment: v))),
+                          _buffSwitch('噪声/填充', 'XHTTP padding / AnyTLS padding / 分片噪声',
+                              _buff.noisePadding,
+                              (v) => _applyBuff(_buff.copyWith(noisePadding: v))),
+                          _buffChips<String>('uTLS 指纹', const <(String, String)>[
+                            ('', '跟随节点'), ('chrome', 'Chrome'),
+                            ('firefox', 'Firefox'), ('safari', 'Safari'),
+                            ('ios', 'iOS'), ('android', 'Android'),
+                            ('random', '随机'),
+                          ], _buff.utls,
+                              (v) => _applyBuff(_buff.copyWith(utls: v))),
+                          _buffSwitch('ECH', '节点提供 ech 配置时 Xray 写入',
+                              _buff.ech,
+                              (v) => _applyBuff(_buff.copyWith(ech: v))),
+                          _buffSwitch('REALITY spiderX', 'REALITY 节点写入爬取路径',
+                              _buff.spiderX,
+                              (v) => _applyBuff(_buff.copyWith(spiderX: v))),
+                          _buffSwitch('WS EarlyData', 'WebSocket 0-RTT 提前数据',
+                              _buff.wsEarlyData,
+                              (v) => _applyBuff(_buff.copyWith(wsEarlyData: v))),
+                          _buffSwitch('gRPC multiMode', 'Xray 多流模式',
+                              _buff.grpcMultiMode,
+                              (v) => _applyBuff(_buff.copyWith(grpcMultiMode: v))),
+                        ],
+                      ),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('UDP 协议'),
+                        children: <Widget>[
+                          _buffChips<int>('Hy2 Brutal', const <(int, String)>[
+                            (0, '跟随节点'), (50, '50M'), (100, '100M'),
+                            (200, '200M'), (500, '500M'),
+                          ], _buff.hy2BrutalMbps,
+                              (v) => _applyBuff(_buff.copyWith(hy2BrutalMbps: v))),
+                          _buffChips<int>('Hy2 端口跳跃', const <(int, String)>[
+                            (0, '不跳'), (10, '10秒'), (30, '30秒'),
+                            (60, '60秒'),
+                          ], _buff.hy2HopSec,
+                              (v) => _applyBuff(_buff.copyWith(hy2HopSec: v))),
+                          _buffChips<String>('TUIC 拥塞', const <(String, String)>[
+                            ('node', '跟随节点'), ('bbr', 'BBR'),
+                            ('cubic', 'Cubic'), ('new_reno', 'NewReno'),
+                          ], _buff.tuicCongestion,
+                              (v) => _applyBuff(_buff.copyWith(tuicCongestion: v))),
+                          _buffSwitch('TUIC 0-RTT', '更快握手（有重放风险取舍）',
+                              _buff.tuicZeroRtt,
+                              (v) => _applyBuff(_buff.copyWith(tuicZeroRtt: v))),
+                          _buffChips<int>('WG 保活', const <(int, String)>[
+                            (0, '关'), (15, '15秒'), (25, '25秒'), (30, '30秒'),
+                          ], _buff.wgKeepalive,
+                              (v) => _applyBuff(_buff.copyWith(wgKeepalive: v))),
+                          _buffChips<int>('WG MTU', const <(int, String)>[
+                            (1408, '1408'), (1380, '1380'), (1280, '1280'),
+                          ], _buff.wgMtu,
+                              (v) => _applyBuff(_buff.copyWith(wgMtu: v))),
+                        ],
+                      ),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('OpenVPN 出口'),
+                        children: <Widget>[
+                          _buffChips<int>('收发缓冲', const <(int, String)>[
+                            (256, '256K'), (512, '512K'), (1024, '1M'),
+                            (2048, '2M'),
+                          ], _buff.ovpnBufKb,
+                              (v) => _applyBuff(_buff.copyWith(ovpnBufKb: v))),
+                          _buffSwitch('replay-window', '抗重放窗口 256/60',
+                              _buff.ovpnReplay,
+                              (v) => _applyBuff(_buff.copyWith(ovpnReplay: v))),
+                          _buffSwitch('explicit-exit-notify', 'UDP 断开通知服务端',
+                              _buff.ovpnExplicitExit,
+                              (v) => _applyBuff(_buff.copyWith(ovpnExplicitExit: v))),
+                          _buffSwitch('persist-tun/key', '重连不重建 TUN/不重读密钥',
+                              _buff.ovpnPersist,
+                              (v) => _applyBuff(_buff.copyWith(ovpnPersist: v))),
+                          _buffChips<int>('reneg-sec', const <(int, String)>[
+                            (0, '不断'), (3600, '1小时'), (-1, '默认'),
+                          ], _buff.ovpnReneg,
+                              (v) => _applyBuff(_buff.copyWith(ovpnReneg: v))),
+                          _buffSwitch('auth-retry', '认证失败自动重试',
+                              _buff.ovpnAuthRetry,
+                              (v) => _applyBuff(_buff.copyWith(ovpnAuthRetry: v))),
+                          _buffChips<int>('server-poll', const <(int, String)>[
+                            (0, '不写'), (10, '10秒'), (30, '30秒'),
+                          ], _buff.ovpnServerPoll,
+                              (v) => _applyBuff(_buff.copyWith(ovpnServerPoll: v))),
+                        ],
+                      ),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('防泄漏 / 保护'),
+                        children: <Widget>[
+                          _buffSwitch('DNS 防泄漏', 'DoH 经前置节点解析',
+                              _buff.dnsLeakProtect,
+                              (v) => _applyBuff(_buff.copyWith(dnsLeakProtect: v))),
+                          _buffSwitch('Kill Switch', '与设置页同一开关，隧道断开阻断流量',
+                              _buff.killSwitch,
+                              (v) => _applyBuff(_buff.copyWith(killSwitch: v))),
+                          _buffChips<String>('IPv6', const <(String, String)>[
+                            ('prefer4', '优先 IPv4'), ('allow6', '允许/优先 v6'),
+                            ('block6', '阻断 IPv6'),
+                          ], _buff.ipv6Mode,
+                              (v) => _applyBuff(_buff.copyWith(ipv6Mode: v))),
+                          _buffSwitch('流量嗅探 Sniff', '域名嗅探供路由/DNS',
+                              _buff.sniff,
+                              (v) => _applyBuff(_buff.copyWith(sniff: v))),
+                        ],
+                      ),
+                    ]),
+                  ],
+                ),
+                ContentGroup(
                   title: '核心与 DNS',
                   hint: '双核心：hy2/tuic 强制 sing-box，其余跟随默认或节点指定。'
                       '前置核心内 DNS 走 DoH 并经节点解析，防泄漏。',
@@ -1186,7 +1456,10 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                           ],
                           selected: <CoreKind>{_defaultCore},
                           onSelectionChanged: (values) {
-                            setState(() => _defaultCore = values.first);
+                            setState(() {
+                              _defaultCore = values.first;
+                              _buff = _buff.copyWith(coreChoice: values.first.name, preset: 'custom');
+                            });
                             unawaited(_save());
                             unawaited(_restartIfRunning());
                           },
