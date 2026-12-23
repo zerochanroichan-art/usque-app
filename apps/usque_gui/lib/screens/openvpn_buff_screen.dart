@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -29,7 +31,11 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
   OvpnBuffSettings _buff = const OvpnBuffSettings();
   bool _loaded = false;
   bool _busy = false;
+  bool _probing = false;
   String? _notice;
+  List<RemoteProbe> _probes = const <RemoteProbe>[];
+  final TextEditingController _log = TextEditingController();
+  OvpnDiagnosis? _diagnosis;
 
   OvpnAnalysis? get _analysis =>
       _ovpn.text.trim().isEmpty ? null : analyzeOvpn(_ovpn.text);
@@ -43,6 +49,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
   @override
   void dispose() {
     _ovpn.dispose();
+    _log.dispose();
     super.dispose();
   }
 
@@ -105,6 +112,118 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
     }
   }
 
+  /// 连接前探测：TCP 连接计时；UDP 发 OpenVPN hard-reset 包等响应。
+  /// tls-crypt/tls-auth 服务器丢弃无密钥包 → 结果标「不确定」不误判。
+  Future<List<RemoteProbe>> _probe() async {
+    final analysis = _analysis;
+    if (analysis == null || analysis.remotes.isEmpty) {
+      _setNotice('先粘贴或导入含 remote 的 .ovpn');
+      return const <RemoteProbe>[];
+    }
+    setState(() => _probing = true);
+    try {
+      final results = await Future.wait(
+        analysis.remotes.map((r) => _probeOne(r, analysis)),
+      );
+      final ranked = rankProbes(results);
+      if (mounted) setState(() => _probes = ranked);
+      return ranked;
+    } finally {
+      if (mounted) setState(() => _probing = false);
+    }
+  }
+
+  Future<RemoteProbe> _probeOne(OvpnRemote r, OvpnAnalysis a) async {
+    final proto = effectiveProto(r, a);
+    final swDns = Stopwatch()..start();
+    List<InternetAddress> addrs;
+    try {
+      addrs = await InternetAddress.lookup(r.host)
+          .timeout(const Duration(seconds: 4));
+    } on Object {
+      return RemoteProbe(remote: r, proto: proto, reachable: false,
+          detail: 'DNS 解析失败');
+    }
+    final dnsMs = swDns.elapsedMilliseconds;
+    if (addrs.isEmpty) {
+      return RemoteProbe(remote: r, proto: proto, reachable: false,
+          dnsMs: dnsMs, detail: 'DNS 无结果');
+    }
+    final addr = addrs.first;
+    if (proto == 'tcp') {
+      final sw = Stopwatch()..start();
+      try {
+        final socket = await Socket.connect(addr, r.port,
+            timeout: const Duration(seconds: 3));
+        final ms = sw.elapsedMilliseconds;
+        socket.destroy();
+        return RemoteProbe(remote: r, proto: proto, reachable: true,
+            latencyMs: ms, dnsMs: dnsMs, detail: 'TCP 端口可达');
+      } on Object {
+        return RemoteProbe(remote: r, proto: proto, reachable: false,
+            dnsMs: dnsMs, detail: 'TCP 连接超时/被拒');
+      }
+    }
+    // UDP hard-reset client v2: opcode 7<<3, 8B session id, ack=0, packet id 0。
+    final rng = Random.secure();
+    final packet = <int>[
+      7 << 3,
+      for (var i = 0; i < 8; i++) rng.nextInt(256),
+      0, 0, 0, 0, 0,
+    ];
+    RawDatagramSocket? sock;
+    try {
+      sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      final sw = Stopwatch()..start();
+      for (var attempt = 0; attempt < 2; attempt++) {
+        sock.send(packet, addr, r.port);
+        final reply = await sock
+            .firstWhere((e) => e == RawSocketEvent.read)
+            .timeout(const Duration(milliseconds: 1400),
+                onTimeout: () => RawSocketEvent.closed);
+        if (reply == RawSocketEvent.read) {
+          final dg = sock.receive();
+          if (dg != null && dg.data.isNotEmpty) {
+            return RemoteProbe(remote: r, proto: proto, reachable: true,
+                latencyMs: sw.elapsedMilliseconds, dnsMs: dnsMs,
+                detail: 'UDP hard-reset 有响应');
+          }
+        }
+      }
+      final uncertain = a.hasTlsCrypt || a.hasTlsAuth;
+      return RemoteProbe(remote: r, proto: proto,
+          reachable: uncertain ? null : false, dnsMs: dnsMs,
+          detail: uncertain
+              ? '无响应（tls-crypt/auth 丢弃探测包，不确定）'
+              : 'UDP 无响应（可能被封/丢包）');
+    } on Object catch (e) {
+      return RemoteProbe(remote: r, proto: proto, reachable: null,
+          dnsMs: dnsMs, detail: '探测异常：$e');
+    } finally {
+      sock?.close();
+    }
+  }
+
+  void _diagnose() {
+    if (_log.text.trim().isEmpty) {
+      _setNotice('先粘贴 OpenVPN 日志（最后 30 行）');
+      return;
+    }
+    setState(() => _diagnosis = classifyOvpnLog(_log.text));
+  }
+
+  /// 一键修复：套诊断建议预设 + 针对性开关。
+  void _applyDiagnosisFix() {
+    final d = _diagnosis;
+    if (d == null) return;
+    var next = ovpnBuffPreset(d.fixPreset, _buff);
+    if (d.stage == '压缩兼容') next = next.copyWith(stripComp: false);
+    if (d.stage == 'DNS解析') next = next.copyWith(dnsFast: true);
+    if (d.stage == '路由下发') next = next.copyWith(routeMode: 'keep');
+    _apply(next, preset: true);
+    _setNotice('已套用「${d.stage}」修复：${d.fixPreset} 预设+针对开关，重新拨号试');
+  }
+
   Future<void> _importFile() async {
     try {
       final files = await widget.controller.pickChainConfigurations();
@@ -142,7 +261,10 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
     }
     setState(() => _busy = true);
     try {
-      final config = buildOptimizedOvpn(raw, _buff);
+      var ranked = _probes;
+      if (_buff.probeFirst && ranked.isEmpty) ranked = await _probe();
+      final config = buildOptimizedOvpn(raw, _buff,
+          rankedRemotes: ranked.map((p) => p.remote).toList());
       final result = await widget.controller.chainProfile(<String, Object?>{
         'action': 'import',
         'source': ChainSource.openvpnCustom.wire,
@@ -379,6 +501,105 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                   ],
                 ),
                 ContentGroup(
+                  title: '连接前探测（治连接率低）',
+                  hint: 'TCP 连接计时 / UDP hard-reset 探测每个已公开 remote，'
+                      '按可达+延迟排序，拨号按名次快切。tls-crypt 无响应=不确定不误判。',
+                  children: <Widget>[
+                    ContentSection(
+                      padding: RowInsets.row,
+                      children: <Widget>[
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: <Widget>[
+                            OutlinedButton.icon(
+                              onPressed: _probing ? null : _probe,
+                              icon: const Icon(LucideIcons.radar, size: 16),
+                              label: Text(_probing ? '探测中…' : '探测全部 remote'),
+                            ),
+                            if (_probes.isNotEmpty && analysis != null)
+                              OutlinedButton.icon(
+                                onPressed: () {
+                                  final (mtu, _) = suggestMtu(_probes, analysis);
+                                  _apply(_buff.copyWith(mtu: mtu, mssfix: true));
+                                  _setNotice('已按探测建议 tun-mtu=$mtu');
+                                },
+                                icon: const Icon(LucideIcons.gauge, size: 16),
+                                label: const Text('套用 MTU 建议'),
+                              ),
+                          ],
+                        ),
+                        if (_probes.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 8),
+                          for (var i = 0; i < _probes.length; i++)
+                            Text(
+                              '${i + 1}. ${_probes[i].label} · '
+                              '${_probes[i].reachable == true ? '${_probes[i].latencyMs}ms' : _probes[i].reachable == null ? '不确定' : '不可达'}'
+                              '${_probes[i].dnsMs != null ? ' · DNS ${_probes[i].dnsMs}ms' : ''}'
+                              ' · ${_probes[i].detail}',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          if (analysis != null) ...<Widget>[
+                            const SizedBox(height: 6),
+                            Text(
+                              '建议：${probeRecommendation(_probes, analysis)}\n'
+                              'MTU：${suggestMtu(_probes, analysis).$2}',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+                ContentGroup(
+                  title: '失败诊断',
+                  hint: '粘贴 OpenVPN 日志最后 30 行，分类失败阶段并一键套修复。',
+                  children: <Widget>[
+                    ContentSection(
+                      padding: RowInsets.row,
+                      children: <Widget>[
+                        TextField(
+                          controller: _log,
+                          maxLines: 4,
+                          minLines: 2,
+                          decoration: const InputDecoration(
+                            hintText: '粘贴日志…',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          children: <Widget>[
+                            OutlinedButton.icon(
+                              onPressed: _diagnose,
+                              icon: const Icon(LucideIcons.stethoscope, size: 16),
+                              label: const Text('诊断'),
+                            ),
+                            if (_diagnosis != null)
+                              FilledButton.icon(
+                                onPressed: _applyDiagnosisFix,
+                                icon: const Icon(LucideIcons.wrench, size: 16),
+                                label: const Text('一键修复'),
+                              ),
+                          ],
+                        ),
+                        if (_diagnosis != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              '阶段：${_diagnosis!.stage}\n原因：${_diagnosis!.cause}\n处理：${_diagnosis!.advice}',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+                ContentGroup(
                   title: '保障 Buff（OpenVPN）',
                   hint: '每个开关写清作用与冲突；互斥项单选，冲突生成时自动跳过。',
                   children: <Widget>[
@@ -428,6 +649,21 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                             ],
                             _buff.preferProto,
                             (v) => _apply(_buff.copyWith(preferProto: v)),
+                          ),
+                          _switch('拨号前探测排序',
+                              '先探测 remote 可达/延迟，拨号按名次试；与 remote-random 冲突（排序优先）。',
+                              _buff.probeFirst,
+                              (v) => _apply(_buff.copyWith(probeFirst: v))),
+                          _chips<String>(
+                            '拨号策略',
+                            '探测排序=短超时快切下一个；顺序=按配置顺序；随机=remote-random。',
+                            const <(String, String)>[
+                              ('ranked', '探测排序'),
+                              ('sequential', '顺序'),
+                              ('random', '随机'),
+                            ],
+                            _buff.dialStrategy,
+                            (v) => _apply(_buff.copyWith(dialStrategy: v)),
                           ),
                           _chips<int>(
                             '缓冲',
@@ -499,6 +735,10 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                           _switch('remote 随机', '多 remote 随机顺序分散负载；单 remote 不生效。',
                               _buff.remoteRandom,
                               (v) => _apply(_buff.copyWith(remoteRandom: v))),
+                          _switch('看门狗 ping',
+                              'ping/ping-restart 早发现死隧道触发重连；覆盖省电保活。',
+                              _buff.watchdog,
+                              (v) => _apply(_buff.copyWith(watchdog: v))),
                           _switch('explicit-exit-notify', 'UDP 断开时通知服务器即时释放；TCP 跳过。',
                               _buff.explicitExit,
                               (v) => _apply(_buff.copyWith(explicitExit: v))),
@@ -582,11 +822,27 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                           _switch('cipher 协商', '保留原 cipher 作 fallback 并允许协商更强算法；tls-crypt/tls-auth 永远原样保留。',
                               _buff.cipherNegotiate,
                               (v) => _apply(_buff.copyWith(cipherNegotiate: v))),
+                          _chips<String>(
+                            '加密偏好',
+                            'AES-GCM 有硬件加速最快；ChaCha20 适合无 AES 加速设备；服务器不支持自动回退。',
+                            const <(String, String)>[
+                              ('negotiate', '自动协商'),
+                              ('aesgcm', 'AES-GCM'),
+                              ('chacha', 'ChaCha20'),
+                              ('keep', '跟随配置'),
+                            ],
+                            _buff.cipherPref,
+                            (v) => _apply(_buff.copyWith(cipherPref: v)),
+                          ),
                           _switch('去压缩', '移除 comp-lzo/compress（VORACLE+DCO 冲突）；服务器强制压缩时关掉。',
                               _buff.stripComp,
                               (v) => _apply(_buff.copyWith(stripComp: v))),
                         ]),
                         _group('路由与防泄漏', <Widget>[
+                          _switch('快速 DNS',
+                              'dhcp-option 1.1.1.1/8.8.8.8 覆盖服务器下发；内网域名异常时关。',
+                              _buff.dnsFast,
+                              (v) => _apply(_buff.copyWith(dnsFast: v))),
                           _switch('DNS 防泄漏', '写 block-outside-dns 注释（Windows 取消注释生效）。',
                               _buff.dnsLeak,
                               (v) => _apply(_buff.copyWith(dnsLeak: v))),
