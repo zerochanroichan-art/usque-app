@@ -180,20 +180,20 @@ OvpnAnalysis analyzeOvpn(String ovpn) {
 /// 提示，生成配置时自动跳过不兼容项，不写假指令。
 class OvpnBuffSettings {
   const OvpnBuffSettings({
-    this.preset = 'allround',
+    this.preset = 'daily', // 默认日常稳定，极限仅可选
     this.mode = 'warp', // warp=WARP→OpenVPN / direct=直连 OpenVPN
     this.preferProto = 'auto', // auto/tcp/udp（仅配置双公开时生效）
     this.remoteRandom = false,
     this.bufKb = 1024, // sndbuf/rcvbuf
-    this.mtu = 1400, // tun-mtu，0=不写
+    this.mtu = 1360, // 保守防分片，稳定优先 // tun-mtu，0=不写
     this.mssfix = true,
     this.keepalive = 'normal', // off/normal/aggressive
     this.inactiveSec = 0, // 0=不写
-    this.reconnect = 'normal', // off/normal/aggressive
-    this.connectTimeout = 30,
-    this.handWindow = 60,
+    this.reconnect = 'aggressive', // 断线快恢复（日常稳定） // off/normal/aggressive
+    this.connectTimeout = 15,
+    this.handWindow = 120, // 握手窗口宽容，弱网不误杀
     this.tranWindow = 3600,
-    this.serverPoll = 10, // 0=不写
+    this.serverPoll = 5, // 0=不写
     this.authRetry = true,
     this.reneg = 0, // -1=默认不写 / 0=不断 / 3600
     this.persist = true,
@@ -386,6 +386,9 @@ class OvpnBuffSettings {
 OvpnBuffSettings ovpnBuffPreset(String id, OvpnBuffSettings cur) {
   final base = cur.copyWith(preset: id);
   return switch (id) {
+    // 日常稳定（默认）：保守参数，连接率与不断线优先，不追求极限吞吐；
+    // 不开 WakeLock/竞速/4M 缓冲，不费电不发热。极限模式仅手动可选。
+    'daily' => const OvpnBuffSettings().copyWith(mode: cur.mode),
     'stable' => base.copyWith(bufKb: 1024, mtu: 1360, keepalive: 'aggressive',
         reconnect: 'aggressive', connectTimeout: 30, handWindow: 120,
         serverPoll: 5, persist: true, explicitExit: true, replay: true,
@@ -436,8 +439,9 @@ OvpnBuffSettings ovpnBuffPreset(String id, OvpnBuffSettings cur) {
 }
 
 const List<(String, String, String)> ovpnBuffPresets = <(String, String, String)>[
-  ('allround', '全方面综合', '速度/稳定/抗封锁/防护均衡，默认推荐'),
-  ('extreme', '极限模式', '客户端拉满榨干服务器：4M缓冲+DCO+竞速+即时重连；费电发热'),
+  ('daily', '日常稳定', '默认推荐：保守稳定，不断线优先，不费电'),
+  ('allround', '全方面综合', '速度/稳定/抗封锁/防护均衡'),
+  ('extreme', '极限模式（可选）', '⚠ 非默认：拉满榨干服务器，费电发热弱网抖动，日常别开'),
   ('stable', '稳定优先', '激进保活+快重连，断线早发现早恢复'),
   ('speed', '速度优先', '大缓冲+DCO+去压缩，吞吐拉满'),
   ('antiblock', '抗封锁优先', '小 MTU 防分片+全流量走隧道+防泄漏'),
@@ -479,6 +483,7 @@ List<String> ovpnBuffConflicts(OvpnBuffSettings b, OvpnAnalysis? a) {
       ..writeln('# DNS race: 多解析器并行，先回者胜');
   }
   if (b.preset == 'extreme') {
+    out.add('极限模式仅可选、非默认：日常请用「日常稳定」，稳定性优先。');
     out.add('极限模式代价：WakeLock+激进保活/重连费电发热，弱网下快切可能抖动；'
         '与省电完全冲突。服务器带宽与物理延迟是上限，客户端只能逼近不能突破。');
     out.add('4M 缓冲吃内存，低端机可能被系统杀进程；异常时降到 2M。');
