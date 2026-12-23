@@ -840,7 +840,14 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
 
   /// Buff 变更统一入口：手动改变自定义，保存，运行中重启核心生效；
   /// Kill Switch 同步到全局 profile（与设置页同一个开关）。
-  void _applyBuff(BuffSettings next, {bool preset = false}) {
+  void _applyBuff(BuffSettings next,
+      {bool preset = false, bool fromDialog = false}) {
+    final previous = _buff;
+    final selectedNode = _selected;
+    final before = selectedNode == null
+        ? const <String>[]
+        : buffConflicts(
+            selectedNode, routeCore(selectedNode, _defaultCore), previous);
     setState(() {
       _buff = preset ? next : next.copyWith(preset: 'custom');
       if (_buff.coreChoice == 'xray') _defaultCore = CoreKind.xray;
@@ -855,6 +862,36 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
         widget.controller.activeProfile.copyWith(killSwitch: _buff.killSwitch),
         changedFields: const <String>['kill_switch'],
       ));
+    }
+    // 新引入的冲突弹提醒：说明不能和什么一起开，可保留（自动跳过）或撤销。
+    if (!fromDialog && selectedNode != null && mounted) {
+      final after = buffConflicts(
+          selectedNode, routeCore(selectedNode, _defaultCore), _buff);
+      final fresh = after.where((w) => !before.contains(w)).toList();
+      if (fresh.isNotEmpty) {
+        unawaited(showDialog<void>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Buff 冲突提醒'),
+            content: Text(
+                '${fresh.map((w) => '• $w').join('\n')}\n\n'
+                '保留则冲突项自动跳过、不影响其它 Buff；撤销则恢复刚才的选择。'),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop();
+                  _applyBuff(previous, preset: true, fromDialog: true);
+                },
+                child: const Text('撤销'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('知道了，保留'),
+              ),
+            ],
+          ),
+        ));
+      }
     }
   }
 
@@ -873,10 +910,13 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
   }
 
   Widget _buffChips<T>(String title, List<(T, String)> options, T current,
-      ValueChanged<T> onPick) {
+      ValueChanged<T> onPick, {String? desc}) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           SizedBox(width: 92, child: Padding(
@@ -890,6 +930,15 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                 onSelected: (_) => onPick(o.$1),
               ),
           ])),
+          ],
+          ),
+          if (desc != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 92, top: 2),
+              child: Text(desc,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant)),
+            ),
         ],
       ),
     );
@@ -1251,6 +1300,26 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                                     preset: true),
                           ),
                       ]),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          switch (_buff.preset) {
+                            'allround' =>
+                              '全方面综合：抗封锁（轻分片/填充/ECH/指纹）+速度（FastOpen/竞速/EarlyData/0-RTT）+稳定（保活/重连/双DNS）+防护（防泄漏/Kill Switch）均衡；Mux 关避 Vision 冲突，Hy2 带宽跟随节点防乱填反伤。',
+                            'stable' =>
+                              '稳定优先：激进保活/重连、MTU 1280、阻断 IPv6；关分片/EarlyData/0-RTT 换兼容性，速度略让。',
+                            'speed' =>
+                              '速度优先：Mux+多路径+Hy2 Brutal 200M+大缓冲；关分片/填充/嗅探，抗封锁弱一些，Mux 与 Vision 冲突时自动跳过。',
+                            'antiblock' =>
+                              '抗封锁优先：强 TLS 分片+噪声填充+ECH/指纹+阻断 IPv6；握手更慢，sing-box 节点分片不生效。',
+                            'powersave' =>
+                              '省电：关竞速/双DNS/保活/分片/填充，Mux 减少连接数；断线发现与重连更慢。',
+                            _ => '自定义：你手动改过的组合，冲突项会在下方和弹窗提醒。',
+                          },
+                          style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant),
+                        ),
+                      ),
                       if (selected != null)
                         for (final warning in buffConflicts(
                             selected, routeCore(selected, _defaultCore), _buff))
@@ -1268,43 +1337,43 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                             ('auto', '自动'), ('singBox', 'sing-box'),
                             ('xray', 'Xray'),
                           ], _buff.coreChoice,
-                              (v) => _applyBuff(_buff.copyWith(coreChoice: v))),
-                          _buffSwitch('TCP NoDelay', 'OpenVPN TCP 直写；核心默认开启',
+                              (v) => _applyBuff(_buff.copyWith(coreChoice: v)), desc: '自动=按协议选能承载的核心；强制 Xray 时 hy2/tuic 等 sing-box 专属协议仍自动回退。'),
+                          _buffSwitch('TCP NoDelay', '减小延迟不攒包；OpenVPN TCP 直写，核心默认开启，无冲突',
                               _buff.tcpNoDelay,
                               (v) => _applyBuff(_buff.copyWith(tcpNoDelay: v))),
-                          _buffSwitch('TCP Fast Open', '双核心 sockopt/dial',
+                          _buffSwitch('TCP Fast Open', '握手少一 RTT 更快；个别网络/服务端不支持会回退普通握手',
                               _buff.tcpFastOpen,
                               (v) => _applyBuff(_buff.copyWith(tcpFastOpen: v))),
-                          _buffSwitch('多路径 MPTCP', '需服务端/系统支持，否则无效果',
+                          _buffSwitch('多路径 MPTCP', '多路径并行传输；需服务端+系统支持，不支持时无效果不报错',
                               _buff.tcpMultiPath,
                               (v) => _applyBuff(_buff.copyWith(tcpMultiPath: v))),
                           _buffChips<String>('拥塞控制', const <(String, String)>[
                             ('', '系统默认'), ('bbr', 'BBR'),
                             ('cubic', 'Cubic'), ('reno', 'Reno'),
                           ], _buff.congestion,
-                              (v) => _applyBuff(_buff.copyWith(congestion: v))),
+                              (v) => _applyBuff(_buff.copyWith(congestion: v)), desc: 'TCP 发包节奏算法，BBR 抗丢包通常更快；sing-box 无此字段，仅 Xray/TUIC/Naïve 生效。'),
                           _buffChips<int>('MTU/MSS', const <(int, String)>[
                             (0, '自动'), (1400, '1400'), (1280, '1280'),
                             (1200, '1200'),
                           ], _buff.mtu,
-                              (v) => _applyBuff(_buff.copyWith(mtu: v))),
+                              (v) => _applyBuff(_buff.copyWith(mtu: v)), desc: '包大小上限，小 MTU 抗分片更稳但吞吐略降；同时作用 OpenVPN/mKCP/Xray MSS。'),
                           _buffChips<String>('保活', const <(String, String)>[
                             ('off', '关/长'), ('normal', '正常'),
                             ('aggressive', '激进'),
                           ], _buff.keepalive,
-                              (v) => _applyBuff(_buff.copyWith(keepalive: v))),
+                              (v) => _applyBuff(_buff.copyWith(keepalive: v)), desc: '心跳频率，激进早发现断线但更耗电/流量；与省电冲突。'),
                           _buffChips<String>('重连/转移', const <(String, String)>[
                             ('off', '关'), ('normal', '正常'),
                             ('aggressive', '激进'),
                           ], _buff.reconnect,
-                              (v) => _applyBuff(_buff.copyWith(reconnect: v))),
-                          _buffSwitch('双栈竞速 Happy Eyeballs', 'Xray 竞速 / sing-box 回退延迟',
+                              (v) => _applyBuff(_buff.copyWith(reconnect: v)), desc: '断线重连与故障转移检测速度，激进恢复快但更耗电。'),
+                          _buffSwitch('双栈竞速 Happy Eyeballs', 'IPv4/IPv6 双栈竞速先到先用；与阻断 IPv6 同开时只竞速 v4',
                               _buff.happyEyeballs,
                               (v) => _applyBuff(_buff.copyWith(happyEyeballs: v))),
-                          _buffSwitch('双 DNS 并行/备用', '第二家 DoH 竞速备用',
+                          _buffSwitch('双 DNS 并行/备用', '两家 DoH 并行/备用防单点挂；多一点查询流量，与省电冲突',
                               _buff.dnsRace,
                               (v) => _applyBuff(_buff.copyWith(dnsRace: v))),
-                          _buffSwitch('Mux 多路复用', '与 Vision/XHTTP 冲突时自动跳过',
+                          _buffSwitch('Mux 多路复用', '多流共用一连接省握手；不能和 Vision flow、XHTTP 一起开（自动跳过），单连接断则全断',
                               _buff.mux,
                               (v) => _applyBuff(_buff.copyWith(mux: v))),
                           if (_buff.mux)
@@ -1312,7 +1381,7 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                               ('h2mux', 'h2mux'), ('smux', 'smux'),
                               ('yamux', 'yamux'),
                             ], _buff.muxProtocol,
-                                (v) => _applyBuff(_buff.copyWith(muxProtocol: v))),
+                                (v) => _applyBuff(_buff.copyWith(muxProtocol: v)), desc: 'sing-box 复用协议，h2mux 兼容性好；Xray 固定自带 Mux 不受此项。'),
                         ],
                       ),
                       ExpansionTile(
@@ -1322,8 +1391,8 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                           _buffChips<String>('TLS 分片', const <(String, String)>[
                             ('off', '关'), ('light', '轻'), ('strong', '强'),
                           ], _buff.tlsFragment,
-                              (v) => _applyBuff(_buff.copyWith(tlsFragment: v))),
-                          _buffSwitch('噪声/填充', 'XHTTP padding / AnyTLS padding / 分片噪声',
+                              (v) => _applyBuff(_buff.copyWith(tlsFragment: v)), desc: '把 ClientHello 切碎抗 SNI 识别；只有 Xray+TCP 生效，强档更慢，与速度冲突。'),
+                          _buffSwitch('噪声/填充', '填充随机长度抗流量特征识别；略增流量，与速度/省电冲突',
                               _buff.noisePadding,
                               (v) => _applyBuff(_buff.copyWith(noisePadding: v))),
                           _buffChips<String>('uTLS 指纹', const <(String, String)>[
@@ -1332,17 +1401,17 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                             ('ios', 'iOS'), ('android', 'Android'),
                             ('random', '随机'),
                           ], _buff.utls,
-                              (v) => _applyBuff(_buff.copyWith(utls: v))),
-                          _buffSwitch('ECH', '节点提供 ech 配置时 Xray 写入',
+                              (v) => _applyBuff(_buff.copyWith(utls: v)), desc: '伪装浏览器 TLS 指纹抗识别；REALITY 必须有指纹，随机档个别节点可能不兼容。'),
+                          _buffSwitch('ECH', '加密 SNI 抗识别；节点没提供 ech 配置时无内容可写，不造假',
                               _buff.ech,
                               (v) => _applyBuff(_buff.copyWith(ech: v))),
-                          _buffSwitch('REALITY spiderX', 'REALITY 节点写入爬取路径',
+                          _buffSwitch('REALITY spiderX', '伪装真实站点爬取行为；只对 REALITY 节点生效',
                               _buff.spiderX,
                               (v) => _applyBuff(_buff.copyWith(spiderX: v))),
-                          _buffSwitch('WS EarlyData', 'WebSocket 0-RTT 提前数据',
+                          _buffSwitch('WS EarlyData', 'WS 握手带数据省一 RTT；只对 WebSocket，服务端不支持时容错重试会剥掉',
                               _buff.wsEarlyData,
                               (v) => _applyBuff(_buff.copyWith(wsEarlyData: v))),
-                          _buffSwitch('gRPC multiMode', 'Xray 多流模式',
+                          _buffSwitch('gRPC multiMode', 'gRPC 多流并行；只对 gRPC 且只有 Xray 支持',
                               _buff.grpcMultiMode,
                               (v) => _applyBuff(_buff.copyWith(grpcMultiMode: v))),
                         ],
@@ -1355,28 +1424,28 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                             (0, '跟随节点'), (50, '50M'), (100, '100M'),
                             (200, '200M'), (500, '500M'),
                           ], _buff.hy2BrutalMbps,
-                              (v) => _applyBuff(_buff.copyWith(hy2BrutalMbps: v))),
+                              (v) => _applyBuff(_buff.copyWith(hy2BrutalMbps: v)), desc: '强制带宽抢占式发包，填超过真实带宽会丢包反伤；只对 Hysteria2。'),
                           _buffChips<int>('Hy2 端口跳跃', const <(int, String)>[
                             (0, '不跳'), (10, '10秒'), (30, '30秒'),
                             (60, '60秒'),
                           ], _buff.hy2HopSec,
-                              (v) => _applyBuff(_buff.copyWith(hy2HopSec: v))),
+                              (v) => _applyBuff(_buff.copyWith(hy2HopSec: v)), desc: '在节点公开端口段内轮换端口抗封端口；节点没公开端口段时不猜、不生效。'),
                           _buffChips<String>('TUIC 拥塞', const <(String, String)>[
                             ('node', '跟随节点'), ('bbr', 'BBR'),
                             ('cubic', 'Cubic'), ('new_reno', 'NewReno'),
                           ], _buff.tuicCongestion,
-                              (v) => _applyBuff(_buff.copyWith(tuicCongestion: v))),
-                          _buffSwitch('TUIC 0-RTT', '更快握手（有重放风险取舍）',
+                              (v) => _applyBuff(_buff.copyWith(tuicCongestion: v)), desc: 'TUIC 的 QUIC 拥塞算法，BBR 一般最快；只对 TUIC。'),
+                          _buffSwitch('TUIC 0-RTT', 'TUIC 0-RTT 省握手；有重放风险取舍，稳定优先预设会关',
                               _buff.tuicZeroRtt,
                               (v) => _applyBuff(_buff.copyWith(tuicZeroRtt: v))),
                           _buffChips<int>('WG 保活', const <(int, String)>[
                             (0, '关'), (15, '15秒'), (25, '25秒'), (30, '30秒'),
                           ], _buff.wgKeepalive,
-                              (v) => _applyBuff(_buff.copyWith(wgKeepalive: v))),
+                              (v) => _applyBuff(_buff.copyWith(wgKeepalive: v)), desc: 'WireGuard 心跳防 NAT 超时，太短耗电；只对 WireGuard。'),
                           _buffChips<int>('WG MTU', const <(int, String)>[
                             (1408, '1408'), (1380, '1380'), (1280, '1280'),
                           ], _buff.wgMtu,
-                              (v) => _applyBuff(_buff.copyWith(wgMtu: v))),
+                              (v) => _applyBuff(_buff.copyWith(wgMtu: v)), desc: 'WireGuard 包大小，1280 最稳、1408 吞吐高；只对 WireGuard。'),
                         ],
                       ),
                       ExpansionTile(
@@ -1387,45 +1456,45 @@ class _FrontProxyScreenState extends State<FrontProxyScreen> {
                             (256, '256K'), (512, '512K'), (1024, '1M'),
                             (2048, '2M'),
                           ], _buff.ovpnBufKb,
-                              (v) => _applyBuff(_buff.copyWith(ovpnBufKb: v))),
-                          _buffSwitch('replay-window', '抗重放窗口 256/60',
+                              (v) => _applyBuff(_buff.copyWith(ovpnBufKb: v)), desc: 'OpenVPN socket 缓冲，高带宽时延积减少丢包；过大占内存。'),
+                          _buffSwitch('replay-window', 'OpenVPN 抗重放攻击窗口；服务端时间漂移大时可能误杀',
                               _buff.ovpnReplay,
                               (v) => _applyBuff(_buff.copyWith(ovpnReplay: v))),
-                          _buffSwitch('explicit-exit-notify', 'UDP 断开通知服务端',
+                          _buffSwitch('explicit-exit-notify', 'OpenVPN UDP 断开主动通知，服务端更快释放；只对 UDP',
                               _buff.ovpnExplicitExit,
                               (v) => _applyBuff(_buff.copyWith(ovpnExplicitExit: v))),
-                          _buffSwitch('persist-tun/key', '重连不重建 TUN/不重读密钥',
+                          _buffSwitch('persist-tun/key', 'OpenVPN 重连更快更稳；无冲突',
                               _buff.ovpnPersist,
                               (v) => _applyBuff(_buff.copyWith(ovpnPersist: v))),
                           _buffChips<int>('reneg-sec', const <(int, String)>[
                             (0, '不断'), (3600, '1小时'), (-1, '默认'),
                           ], _buff.ovpnReneg,
-                              (v) => _applyBuff(_buff.copyWith(ovpnReneg: v))),
-                          _buffSwitch('auth-retry', '认证失败自动重试',
+                              (v) => _applyBuff(_buff.copyWith(ovpnReneg: v)), desc: 'OpenVPN 密钥重协商周期，不断更稳但安全性取舍；服务端可能强制。'),
+                          _buffSwitch('auth-retry', 'OpenVPN 认证失败自动重试不弹窗；密码错时会反复试',
                               _buff.ovpnAuthRetry,
                               (v) => _applyBuff(_buff.copyWith(ovpnAuthRetry: v))),
                           _buffChips<int>('server-poll', const <(int, String)>[
                             (0, '不写'), (10, '10秒'), (30, '30秒'),
                           ], _buff.ovpnServerPoll,
-                              (v) => _applyBuff(_buff.copyWith(ovpnServerPoll: v))),
+                              (v) => _applyBuff(_buff.copyWith(ovpnServerPoll: v)), desc: 'OpenVPN 等服务端响应超时，短了早重连、长了更容忍抖动。'),
                         ],
                       ),
                       ExpansionTile(
                         tilePadding: EdgeInsets.zero,
                         title: const Text('防泄漏 / 保护'),
                         children: <Widget>[
-                          _buffSwitch('DNS 防泄漏', 'DoH 经前置节点解析',
+                          _buffSwitch('DNS 防泄漏', 'DNS 经前置加密解析防本地泄漏/污染；关掉解析快一点但可能泄漏',
                               _buff.dnsLeakProtect,
                               (v) => _applyBuff(_buff.copyWith(dnsLeakProtect: v))),
-                          _buffSwitch('Kill Switch', '与设置页同一开关，隧道断开阻断流量',
+                          _buffSwitch('Kill Switch', '隧道断开时阻断全部流量防直连泄漏；前置挂了会全网断，急用可临时关',
                               _buff.killSwitch,
                               (v) => _applyBuff(_buff.copyWith(killSwitch: v))),
                           _buffChips<String>('IPv6', const <(String, String)>[
                             ('prefer4', '优先 IPv4'), ('allow6', '允许/优先 v6'),
                             ('block6', '阻断 IPv6'),
                           ], _buff.ipv6Mode,
-                              (v) => _applyBuff(_buff.copyWith(ipv6Mode: v))),
-                          _buffSwitch('流量嗅探 Sniff', '域名嗅探供路由/DNS',
+                              (v) => _applyBuff(_buff.copyWith(ipv6Mode: v)), desc: '优先 v4 避 v6 泄漏/慢；阻断最防泄漏但纯 v6 资源打不开；允许则双栈竞速。'),
+                          _buffSwitch('流量嗅探 Sniff', '嗅探域名供分流/DNS 决策；关掉略省性能但分流可能不准',
                               _buff.sniff,
                               (v) => _applyBuff(_buff.copyWith(sniff: v))),
                         ],
