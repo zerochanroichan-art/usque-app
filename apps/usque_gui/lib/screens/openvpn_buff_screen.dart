@@ -91,6 +91,9 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
     final before = ovpnBuffConflicts(prev, _analysis).toSet();
     setState(() => _buff = preset ? next : next.copyWith(preset: 'custom'));
     unawaited(_save());
+    if (preset && next.preset == 'china') {
+      unawaited(_applyChinaWarp());
+    }
     final fresh = ovpnBuffConflicts(_buff, _analysis)
         .where((c) => !before.contains(c))
         .toList();
@@ -132,7 +135,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
       final results = await Future.wait(
         analysis.remotes.map((r) => _probeOne(r, analysis)),
       );
-      final ranked = rankProbes(results);
+      final ranked = rankProbes(results, china: _buff.preset == 'china');
       if (mounted) setState(() => _probes = ranked);
       return ranked;
     } finally {
@@ -312,6 +315,22 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
         }
       });
     }
+  }
+
+  /// 大陆专项 WARP 侧：QUIC/HTTP3 常被封 → MASQUE 切 HTTP/2（TCP 443），
+  /// 并自动分配最优端点（避开被封端口，探测选可达的 443/8443/4443）。
+  /// 与速度优先冲突：HTTP/2 延迟略高但连接率优先；恢复在高级设置改回自动。
+  Future<void> _applyChinaWarp() async {
+    final profile = widget.controller.activeProfile;
+    if (profile.transport != TransportPolicy.http2) {
+      await widget.controller.saveNetwork(
+        profile.copyWith(transport: TransportPolicy.http2),
+        changedFields: const <String>['transport'],
+      );
+    }
+    await _applyWarpBest(silent: true);
+    _setNotice('大陆专项已生效：WARP 切 HTTP/2（抗 QUIC 封锁）+端点自动分配'
+        '+OpenVPN 已公开 TCP 优先（没公开不猜）+防污染 DNS+MTU 1280+抗 NAT 保活');
   }
 
   void _diagnose() {
