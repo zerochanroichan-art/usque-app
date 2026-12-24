@@ -217,24 +217,44 @@ List<WarpEndpointCandidate> warpEndpointCandidatesExpanded(
     {bool lowLatencyHunt = true}) {
   if (!lowLatencyHunt) return warpEndpointCandidates;
   final out = <WarpEndpointCandidate>[];
+  // 穷举 198/199 全段 .1-.254:443（.1 仅 H3，引擎 H2 拒绝 .1，保留测 H3）
   for (final (seg, v6seg) in <(int, int)>[(199, 104), (198, 103)]) {
-    for (var host = 1; host <= 250; host += host < 16 ? 1 : 6) {
-      out.add(WarpEndpointCandidate(
-        '162.159.$seg.$host',
-        '2606:4700:$v6seg::$host',
-        443,
-        '$seg.$host',
-        h3: host <= 2,
-      ));
+    for (var host = 1; host <= 254; host++) {
+      out.add(WarpEndpointCandidate('162.159.$seg.$host',
+          '2606:4700:$v6seg::$host', 443, '$seg.$host', h3: host <= 2));
     }
   }
-  out.addAll(const <WarpEndpointCandidate>[
-    WarpEndpointCandidate('162.159.199.2', '2606:4700:104::2', 8443, '199.2 · 8443 备用', h3: true),
-    WarpEndpointCandidate('162.159.198.2', '2606:4700:103::2', 8443, '198.2 · 8443 备用', h3: true),
-    WarpEndpointCandidate('162.159.199.2', '2606:4700:104::2', 4443, '199.2 · 4443 备用', h3: true),
-    WarpEndpointCandidate('162.159.198.2', '2606:4700:103::2', 4443, '198.2 · 4443 备用', h3: true),
-  ]);
+  // 备用端口（引擎端口取配置值，任意端口可写）：不同端口 anycast 路由可能
+  // 落不同机房，是找日本低延迟的关键变量。子集铺开避免爆炸。
+  for (final port in <int>[8443, 4443, 2053, 2083, 2087, 2096]) {
+    for (final (seg, v6seg) in <(int, int)>[(199, 104), (198, 103)]) {
+      for (final host in <int>[2, 3, 5, 10, 20, 50, 100, 150, 200]) {
+        out.add(WarpEndpointCandidate('162.159.$seg.$host',
+            '2606:4700:$v6seg::$host', port, '$seg.$host · $port',
+            h3: host <= 2));
+      }
+    }
+  }
   return out;
+}
+
+/// Cloudflare 日本机房 colo（trace 实测判定，绝不用 ipinfo 注册地冒充）。
+const Set<String> warpJapanColos = <String>{'NRT', 'KIX', 'NGO', 'FUK', 'OKA', 'HND'};
+const Map<String, String> warpColoZh = <String, String>{
+  'NRT': '日本·东京成田', 'KIX': '日本·大阪关西', 'NGO': '日本·名古屋',
+  'FUK': '日本·福冈', 'OKA': '日本·冲绳', 'HND': '日本·东京羽田',
+  'HKG': '香港', 'TPE': '台湾·台北', 'SIN': '新加坡', 'ICN': '韩国·首尔',
+};
+bool warpIsJapanColo(String? colo) =>
+    colo != null && warpJapanColos.contains(colo.toUpperCase());
+String warpColoLabel(String? colo) => colo == null || colo.isEmpty
+    ? '机房未确认'
+    : '${warpColoZh[colo.toUpperCase()] ?? colo.toUpperCase()} ($colo)';
+
+/// 严格低延迟排名：最低延迟为主，抖动/丢包重罚，其余偏好只作微调。
+double warpLatencyScore(WarpEndpointProbe p) {
+  final min = p.minMs; if (min == null) return double.infinity;
+  return min + (p.avgMs! - min) * 0.5 + p.jitterMs * 2 + p.lossPercent * 10;
 }
 
 /// WARP Buff（v1.8）：与 OpenVPN TCP/UDP Buff 独立叠加，可同时开。
@@ -242,19 +262,19 @@ class WarpBuffSettings {
   const WarpBuffSettings({
     this.preset = 'daily',
     this.lowLatencyHunt = true, // 扩候选两段式找 ~50ms
-    this.targetMs = 50, // 目标延迟，达标高亮
+    this.targetMs = 80, // 目标延迟，达标高亮
     this.preferH3 = false, // 偏好 H3/QUIC（与偏好 H2 互斥）
     this.preferH2 = false, // 偏好 H2/TCP（大陆抗封锁）
     this.prefer443 = true, // 443 端口优先
     this.ipv6Prefer = false, // IPv6 可达加分更多
-    this.sameCountry = '', // 同国家筛选（中文名，空=不限）；anycast 仅供参考
+    this.sameCountry = '日本', // 默认只显示 trace 实测日本机房；空=不限
     this.jitterGuard = true, // 抖动重罚，稳优先
     this.lossGuard = true, // 丢包重罚
     this.sticky = true, // 粘性防抖不乱跳
     this.failover = true, // 当前死了自动故障转移
     this.cacheResults = true, // 缓存探测结果，打开秒显
     this.retestMinutes = 5, // 自动复测间隔
-    this.parallel = 32, // 并行探测并发
+    this.parallel = 64, // 并行探测并发
   });
   final String preset;
   final bool lowLatencyHunt;
@@ -356,8 +376,9 @@ List<String> warpBuffConflicts(WarpBuffSettings w) {
     out.add('偏好 H3 与偏好 H2 互斥：评分时 H2 优先（连接率），关掉一个更明确。');
   }
   if (w.sameCountry.isNotEmpty) {
-    out.add('同国家筛选「${w.sameCountry}」：WARP 是 anycast，ipinfo 国家是注册地'
-        '仅供参考，实际机房以连上后出口地区为准；筛完无节点会如实显示 0。');
+    out.add('只显示「${w.sameCountry}」：以直连端点查 Cloudflare trace 的'
+        '实测机房 colo 为准（NRT/KIX/NGO/FUK 等），不用 ipinfo 注册地冒充；'
+        '非日本/未确认单独折叠，0 个如实显示并自动扩扫。');
   }
   if (!w.sticky) out.add('关粘性防抖：端点可能来回跳，链式 OpenVPN 会反复重连。');
   if (w.parallel > 48) out.add('并行探测过高可能被网络限速/误判丢包，建议 ≤48。');
@@ -378,7 +399,7 @@ double warpBuffScore(WarpEndpointProbe p, int? ovpnMs, WarpBuffSettings w,
   if (w.ipv6Prefer && p.ipv6Ms != null) s -= 15;
   if (w.jitterGuard) s += p.jitterMs * 1.5;
   if (w.lossGuard) s += p.lossPercent * 8;
-  if (w.sameCountry.isNotEmpty && country == w.sameCountry) s -= 40;
+  if (w.sameCountry.isNotEmpty && country == w.sameCountry) s -= 1000;
   if ((p.minMs ?? 9999) <= w.targetMs) s -= 30; // 达标 50ms 大加分
   return s;
 }
