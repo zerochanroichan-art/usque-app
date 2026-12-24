@@ -58,7 +58,7 @@ class _HomeExitGeoCardState extends State<HomeExitGeoCard> {
             padding: const EdgeInsets.only(top: UsqueSpace.m),
             child: Panel(
               key: const ValueKey('home-exit-geo'),
-              padding: const EdgeInsetsDirectional.fromSTEB(18, 14, 14, 14),
+              padding: const EdgeInsetsDirectional.fromSTEB(22, 18, 18, 18),
               child: Row(
                 children: [
                   Icon(LucideIcons.mapPin, size: 19, color: muted),

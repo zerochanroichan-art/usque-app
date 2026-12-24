@@ -145,7 +145,7 @@ class HomeConnectionHero extends StatelessWidget {
         busy: view.busy,
         actionLabel: action,
         semanticLabel: '${strings.get('connection_status')}: $status',
-        size: size * 0.84,
+        size: size * 0.88,
         onPressed: !canAct
             ? null
             : pendingStart || retryCleanup
@@ -191,7 +191,7 @@ class HomeConnectionHero extends StatelessWidget {
       return LayoutBuilder(
         key: const ValueKey('mobile-connection-section'),
         builder: (context, constraints) {
-          final size = (constraints.maxWidth * 0.38).clamp(126.0, 160.0); // ~30% smaller; freed space shows config card
+          final size = (constraints.maxWidth * 0.44).clamp(150.0, 196.0); // large-screen scale-up, left button
           // Top row: connect button LEFT, emotion area RIGHT, side by
           // side in the upper area; exit country/region (ipinfo, Chinese)
           // fills the free space below.
@@ -272,7 +272,7 @@ class HomeConnectionHero extends StatelessWidget {
         builder: (context, constraints) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Center(child: ring(constraints.maxWidth.clamp(126.0, 182.0))),
+            Center(child: ring(constraints.maxWidth.clamp(150.0, 210.0))),
             const SizedBox(height: UsqueSpace.l),
             session,
           ],
