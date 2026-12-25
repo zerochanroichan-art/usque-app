@@ -7,6 +7,7 @@ import '../core/chain_strings.dart';
 import '../core/user_facing_errors.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../services/vpngate_probe.dart';
 import '../state/scenario_gate_leases.dart';
 import '../widgets/chain_editor_layout.dart';
 import '../widgets/common.dart';
@@ -115,6 +116,8 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
   /// probe-status filter), so paging still walks the Japanese pool.
   bool _japanTcpVerifiedOnly = false;
   bool _japanBusy = false;
+  final _hostProbe = VpnGateHostProbe();
+  Map<String,int?> _measuredRtt = const {};
   String? _japanNotice;
 
   /// Rows actually shown: the loaded page, narrowed by the preset filter.
@@ -799,7 +802,7 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
     setState(() {
       _japanBusy = true;
       _japanNotice =
-          '正在刷新并扫描日本节点…链式经日本 WARP 前置（WARP Buff 50ms 猎取日本 colo）。';
+          '正在并行扫描日/韩/台/港节点并实测延迟…链式经 WARP 前置（50ms 猎取）。';
     });
     try {
       final refreshNote = await _refreshJapanIfNeeded();
@@ -809,35 +812,52 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
         return;
       }
       final l4 = _profile.dataPlane == DataPlaneMode.l4Proxy;
+      // Parallel fetch: 4 countries at once, pages in parallel batches
+      // (was up to 10 serial round trips for Japan alone).
       final scanned = <String, VpnGateServer>{};
       var total = 0;
-      for (var offset = 0; offset < 500; offset += 50) {
-        final page = await _controller.listVpnGate(
-          countryCode: 'JP',
-          offset: offset,
-          sort: VpnGateSort.status,
-        );
-        if (!mounted || !_foreground) return;
-        total = page.total;
-        for (final server in page.servers) {
-          scanned['${server.id}\n${server.configSha256}'] = server;
+      Future<void> scanCountry(String code) async {
+        final first = await _controller.listVpnGate(
+            countryCode: code, offset: 0, sort: VpnGateSort.status);
+        total += first.total;
+        void add(VpnGateDirectory page) {
+          for (final server in page.servers) {
+            scanned['${server.id}\n${server.configSha256}'] = server;
+          }
         }
-        if (page.servers.isEmpty || offset + page.servers.length >= total) {
-          break;
+        add(first);
+        final offsets = [
+          for (var o = 50; o < first.total && o < 500; o += 50) o
+        ];
+        for (var i = 0; i < offsets.length; i += 4) {
+          final pages = await Future.wait(offsets.skip(i).take(4).map(
+              (o) => _controller.listVpnGate(
+                  countryCode: code, offset: o, sort: VpnGateSort.status)));
+          pages.forEach(add);
         }
       }
-      final best = pickBestVpnGateJapan(scanned.values, l4: l4);
+      await Future.wait(
+          vpnGateFourCountries.keys.map(scanCountry));
+      if (!mounted || !_foreground) return;
+      // Real local RTT for the pre-ranked top 24, then composite rank.
+      final preRanked = vpnGateFailoverChain(scanned.values,
+          l4: l4, limit: 24);
+      _measuredRtt = await _hostProbe.probeAll(preRanked);
+      if (!mounted || !_foreground) return;
+      final chain = vpnGateFailoverChain(scanned.values,
+          l4: l4, measuredRttMs: _measuredRtt, limit: 5);
+      final best = chain.firstOrNull;
       if (best == null) {
         setState(() {
           _japanNotice =
-              '${refreshNote ?? ''}未找到可用的日本节点：已扫描 ${scanned.length}/$total 个'
+              '${refreshNote ?? ''}未找到可用的四国节点：已扫描 ${scanned.length}/$total 个'
               '（池探测失败${l4 ? '、L4 下 UDP' : ''}不选），未做任何更改，也不会拿其他国家冒充。可刷新后重试。';
         });
         return;
       }
       setState(() {
         _favoritesOnly = false;
-        _country = 'JP';
+        _country = best.countryCode?.toUpperCase() ?? 'JP';
         _sort = VpnGateSort.latency;
         _japanTcpVerifiedOnly = false;
         _offset = 0;
@@ -853,31 +873,42 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
         _ => '池探测未验证',
       };
       final summary =
-          'JP · ${best.ip} · ${best.protocol?.toUpperCase() ?? '协议未报告'} · '
+          '${best.countryCode ?? ''} · ${best.ip} · ${best.protocol?.toUpperCase() ?? '协议未报告'} · '
           '${best.pingMs == null ? 'ping 未报告' : '${best.pingMs} ms'} · '
           '${vpnGateResidentialLabel(best)} · $probeText'
-          '（已扫描 ${scanned.length}/$total 个日本节点）';
+          '（已扫描 ${scanned.length}/$total 个四国节点，实测主机RTT ${_measuredRtt[best.id]?.toString() ?? '超时'}ms）';
       if (!_sceneDraft && _draft == _baseline && _draft.enabled) {
         setState(
           () => _japanNotice =
-              '${refreshNote ?? ''}已是当前日本链式节点：$summary。前置为日本 WARP（Buff 50ms 猎取）。',
+              '${refreshNote ?? ''}已是当前最优链式节点：$summary。',
         );
         return;
       }
       await _save();
+      // Auto-failover: dead/rejected node -> next in chain (max 3 tries).
+      var appliedNode = best;
+      for (var attempt = 1;
+          attempt < chain.length && attempt < 3 && !_sceneDraft;
+          attempt++) {
+        final ok = _saveError == null && appliedNode.matches(_baseline);
+        if (ok || !mounted || !_foreground) break;
+        appliedNode = chain[attempt];
+        _selectServer(appliedNode);
+        await _save();
+      }
       if (!mounted) return;
       final applied =
-          _sceneDraft ? _accepted : _saveError == null && best.matches(_baseline);
+          _sceneDraft ? _accepted : _saveError == null && appliedNode.matches(_baseline);
       setState(() {
         _japanNotice = applied
-            ? '${refreshNote ?? ''}已一键应用日本链式：$summary。前置为日本 WARP（Buff 50ms 猎取）。'
-            : '一键日本链式未确认应用（已选 $summary），请看下方错误后重试。';
+            ? '${refreshNote ?? ''}已一键应用四国最优链式：$summary（失败自动转移备选 ${chain.length - 1} 个）。'
+            : '一键四国链式未确认应用（已选 $summary），请看下方错误后重试。';
       });
     } on Object catch (error) {
       if (mounted) {
         setState(
           () => _japanNotice =
-              '一键日本链式失败：${userFacingError(_controller.strings, error)} 未确认应用，请刷新后重试。',
+              '一键四国链式失败：${userFacingError(_controller.strings, error)} 未确认应用，请刷新后重试。',
         );
       }
     } finally {
@@ -969,8 +1000,8 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
       // Grouped page: headers interleaved with the same server rows (same
       // radio keys), so selection and paging behave as before.
       final visibleServers = _visibleServers;
-      final groupedItems = <(VpnGateGroupedServers?, VpnGateServer?)>[
-        for (final group in groupVpnGateServers(visibleServers)) ...[
+      final groupedItems = <(VpnGateCountryGroup?, VpnGateServer?)>[
+        for (final group in groupVpnGateByCountry(visibleServers)) ...[
           (group, null),
           for (final server in group.servers) (null, server),
         ],
@@ -1068,7 +1099,7 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(LucideIcons.zap, size: 16),
-                      label: Text(_japanBusy ? '扫描日本节点中…' : '一键日本链式'),
+                      label: Text(_japanBusy ? '扫描四国节点中…' : '一键四国最优链式'),
                     ),
                   ],
                 ),
@@ -1330,16 +1361,16 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
     },
   );
   /// Probe-status/protocol group header for the loaded page.
-  Widget _groupHeader(VpnGateGroupedServers group, ThemeData theme) {
-    final hints = group.residentialHints;
+  Widget _groupHeader(VpnGateCountryGroup group, ThemeData theme) {
+    final hints = group.servers.where((s) => vpnGateResidentialHint(s) != null).length;
     return Padding(
-      key: ValueKey('vpn-gate-group-${group.group.name}'),
+      key: ValueKey('vpn-gate-group-${group.code}'),
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
       child: Row(
         children: [
           Flexible(
             child: Text(
-              '${group.group.label} · ${group.servers.length}'
+              '${group.label} · ${group.servers.length} · 延迟排行${group.bestPingMs == null ? '' : ' · 最低 ${group.bestPingMs}ms'}'
               '${hints > 0 ? ' · 疑似住宅 $hints（未证实）' : ''}',
               style: theme.textTheme.titleSmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
