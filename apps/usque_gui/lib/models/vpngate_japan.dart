@@ -139,23 +139,50 @@ const _ispTokenAliases = <String, String>{'auone': 'au', 'eonet': 'eo'};
 /// The ISP keyword found in [server]'s hostname, or null. Short keywords
 /// (`au`, `eo`, `ocn`, `ntt`) must be a hostname token (optionally followed
 /// by digits, e.g. `ocn123`); longer ones may appear inside a token.
+final RegExp _hostnameTokenSplit = RegExp(r'[^a-z0-9]+');
+
+/// Bounded memo by hostname. The hint is consulted inside sort
+/// comparators, so an uncached call recompiled regexes and re-split the
+/// hostname O(n log n) times per ranking.
+final Map<String, String?> _residentialHintCache = {};
+
 String? vpnGateResidentialHint(VpnGateServer server) {
   final hostname = server.hostname.toLowerCase();
   if (hostname.isEmpty) return null;
+  if (_residentialHintCache.containsKey(hostname)) {
+    return _residentialHintCache[hostname];
+  }
+  final hint = _residentialHint(hostname);
+  if (_residentialHintCache.length >= 4096) _residentialHintCache.clear();
+  _residentialHintCache[hostname] = hint;
+  return hint;
+}
+
+String? _residentialHint(String hostname) {
   final tokens = hostname
-      .split(RegExp(r'[^a-z0-9]+'))
+      .split(_hostnameTokenSplit)
       .where((token) => token.isNotEmpty)
-      .toList();
+      .toList(growable: false);
   for (final keyword in vpnGateJapanIspKeywords) {
     if (keyword.contains('-')) {
       if (hostname.contains(keyword)) return keyword;
       continue;
     }
     if (keyword.length <= 3) {
-      final tokenPattern = RegExp('^$keyword[0-9]*\$');
-      if (tokens.any(tokenPattern.hasMatch)) return keyword;
-      if (tokens.any((token) => _ispTokenAliases[token] == keyword)) {
-        return keyword;
+      // Token equal to the keyword, optionally followed by digits only
+      // (the former `^keyword[0-9]*$` pattern, without recompiling it).
+      for (final token in tokens) {
+        if (_ispTokenAliases[token] == keyword) return keyword;
+        if (!token.startsWith(keyword)) continue;
+        var digitsOnly = true;
+        for (var i = keyword.length; i < token.length; i++) {
+          final unit = token.codeUnitAt(i);
+          if (unit < 0x30 || unit > 0x39) {
+            digitsOnly = false;
+            break;
+          }
+        }
+        if (digitsOnly) return keyword;
       }
       continue;
     }
@@ -267,6 +294,8 @@ const vpnGateFourCountries = <String, String>{
   'TW': '🇹🇼 台湾',
   'HK': '🇭🇰 香港',
 };
+
+const _fourCountryRank = <String, int>{'JP': 0, 'KR': 1, 'TW': 2, 'HK': 3};
 
 bool vpnGateFourCountry(VpnGateServer s) =>
     vpnGateFourCountries.containsKey(s.countryCode?.toUpperCase());
@@ -381,12 +410,9 @@ List<VpnGateCountryGroup> groupVpnGateByCountry(
   }
   final codes = byCode.keys.toList()
     ..sort((a, b) {
-      int rank(String c) {
-        final i = vpnGateFourCountries.keys.toList().indexOf(c);
-        return i < 0 ? 99 : i;
-      }
-
-      final r = rank(a).compareTo(rank(b));
+      final r = (_fourCountryRank[a] ?? 99).compareTo(
+        _fourCountryRank[b] ?? 99,
+      );
       return r != 0 ? r : byCode[b]!.length.compareTo(byCode[a]!.length);
     });
   return [
