@@ -44,6 +44,7 @@ const String _kWarpV20 = 'zero_warp_v20_migrated';
 class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
   final TextEditingController _ovpn = TextEditingController();
   OvpnBuffSettings _buff = const OvpnBuffSettings();
+  int _tab = 0; // 0=WARP调试 1=Open调试
   bool _loaded = false;
   bool _busy = false;
   bool _probing = false;
@@ -1308,6 +1309,26 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                     ],
                   ),
                 ContentGroup(
+                  title: '调试分类',
+                  children: <Widget>[
+                    ContentSection(
+                      padding: RowInsets.row,
+                      children: <Widget>[
+                        SegmentedButton<int>(
+                          segments: const <ButtonSegment<int>>[
+                            ButtonSegment<int>(value: 0, label: Text('WARP调试')),
+                            ButtonSegment<int>(value: 1, label: Text('Open调试')),
+                          ],
+                          selected: <int>{_tab},
+                          onSelectionChanged: (v) =>
+                              setState(() => _tab = v.first),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                if (_tab == 1)
+                ContentGroup(
                   title: '走法',
                   hint: '机场前置已删。TCP 配置 WARP 模式写 socks-proxy 1080；'
                       'UDP 靠链式出口引擎承载。',
@@ -1330,6 +1351,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                   ],
                 ),
 
+                if (_tab == 0)
                 ContentGroup(
                   title: 'WARP 端点专项（链式 OpenVPN 命脉）',
                   hint: '硬条件：日韩台港节点+≤50ms+高吞吐+高稳定。真穷举 4600+ 组合低并发快筛（旧版 96 并发自造排队延迟），trace 验四国机房，国家分组延迟排行，手动选择；持续猎取猎到 ≤50ms 自动切换。anycast 落点由线路路由决定，猎不到如实显示最优，不假标。'
@@ -1501,6 +1523,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                     ),
                   ],
                 ),
+                if (_tab == 0)
                 ContentGroup(
                   title: 'WARP 真优化（与 TCP/UDP 同时生效）',
                   hint: 'WARP Buff 管端点筛选/偏好，TCP/UDP Buff 管 OpenVPN 参数，'
@@ -1633,6 +1656,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                     ),
                   ],
                 ),
+                if (_tab == 1)
                 ContentGroup(
                   title: 'OpenVPN 配置',
                   hint: '粘贴或导入 .ovpn；只用配置已公开的 remote/端口/协议，没公开的不猜。',
@@ -1707,6 +1731,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                     ),
                   ],
                 ),
+                if (_tab == 1)
                 ContentGroup(
                   title: '连接前探测（治连接率低）',
                   hint: 'TCP 连接计时 / UDP hard-reset 探测每个已公开 remote，'
@@ -1761,6 +1786,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                     ),
                   ],
                 ),
+                if (_tab == 1)
                 ContentGroup(
                   title: '失败诊断',
                   hint: '粘贴 OpenVPN 日志最后 30 行，分类失败阶段并一键套修复。',
@@ -1806,6 +1832,7 @@ class _OpenVpnBuffScreenState extends State<OpenVpnBuffScreen> {
                     ),
                   ],
                 ),
+                if (_tab == 1)
                 ContentGroup(
                   title: 'OpenVPN 真优化（TCP/UDP）',
                   hint: '不是模式：优化默认全开并真写进生成配置；开关可关，冲突自动跳过。',
