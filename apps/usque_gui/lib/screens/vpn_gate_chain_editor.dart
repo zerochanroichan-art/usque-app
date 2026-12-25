@@ -108,6 +108,11 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
   // the page's double offset or the failure tile's bool expansion state.
   final _directoryTextStorage = PageStorageBucket();
   Timer? _hourly, _poll, _ageTick;
+
+  /// Minute pulse for the "fetched … ago" labels only. Bumping this
+  /// rebuilds the age text and the already-built server rows, instead of
+  /// setState-ing the whole page (header, filters, bottom bar) each minute.
+  final ValueNotifier<int> _agePulse = ValueNotifier<int>(0);
   String _country = 'ALL';
   bool _favoritesOnly = false;
   VpnGateSort _sort = VpnGateSort.status;
@@ -195,7 +200,7 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
       if (_foreground) unawaited(_refresh());
     });
     _ageTick = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (_foreground) setState(() {});
+      if (_foreground) _agePulse.value++;
     });
     _poll = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_foreground &&
@@ -265,6 +270,7 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
     _hourly?.cancel();
     _poll?.cancel();
     _ageTick?.cancel();
+    _agePulse.dispose();
     if (_nodeOperation != null) unawaited(_cancelNode(rebuild: false));
     if (_scenePreparedDraft case final prepared?
         when widget.onRetainPreparedGate != null) {
@@ -1006,9 +1012,16 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
           for (final server in group.servers) (null, server),
         ],
       ];
-      final now = widget.now();
       final fetchedAt = _directory.sourceFetchedAt;
-      final age = fetchedAt == null ? null : now.difference(fetchedAt);
+      // Row index by server identity, so findChildIndexCallback is a map
+      // lookup instead of a linear scan per keyed row.
+      final groupedIndex = <(String, String), int>{};
+      for (var i = 0; i < groupedItems.length; i++) {
+        final server = groupedItems[i].$2;
+        if (server != null) {
+          groupedIndex[(server.id, server.configSha256)] = i;
+        }
+      }
       final theme = Theme.of(context);
       final slivers = <Widget>[
         SliverToBoxAdapter(
@@ -1032,25 +1045,42 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
                 ),
               ),
               children: [
-                Text(
-                  key: const ValueKey('vpn-gate-list-age'),
-                  '${strings.get('gate_source_fetched')}: ${vpnGateObservationAge(fetchedAt, now, strings)}',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
+                // Only this label (and its stale warning) refreshes on the
+                // minute pulse; the rest of the page does not rebuild.
+                ValueListenableBuilder<int>(
+                  valueListenable: _agePulse,
+                  builder: (context, _, _) {
+                    final now = widget.now();
+                    final age = fetchedAt == null
+                        ? null
+                        : now.difference(fetchedAt);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          key: const ValueKey('vpn-gate-list-age'),
+                          '${strings.get('gate_source_fetched')}: ${vpnGateObservationAge(fetchedAt, now, strings)}',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        if (age != null && age > const Duration(hours: 3))
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: InlineStatus(
+                              label: strings.get(
+                                age > const Duration(hours: 24)
+                                    ? 'gate_source_very_old'
+                                    : 'gate_source_old',
+                              ),
+                              tone: StatusTone.warning,
+                            ),
+                          ),
+                      ],
+                    );
+                  },
                 ),
-                if (age != null && age > const Duration(hours: 3))
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: InlineStatus(
-                      label: strings.get(
-                        age > const Duration(hours: 24)
-                            ? 'gate_source_very_old'
-                            : 'gate_source_old',
-                      ),
-                      tone: StatusTone.warning,
-                    ),
-                  ),
                 const SizedBox(height: 16),
                 if (_fetchError != null)
                   Padding(
@@ -1184,20 +1214,21 @@ class _VpnGateChainEditorState extends State<VpnGateChainEditor>
         ),
         SliverList.builder(
           itemCount: groupedItems.length,
-          findChildIndexCallback: (key) {
-            if (key is! ValueKey<(String, String)>) return null;
-            final index = groupedItems.indexWhere(
-              (item) =>
-                  item.$2 != null &&
-                  (item.$2!.id, item.$2!.configSha256) == key.value,
-            );
-            return index < 0 ? null : index;
-          },
+          findChildIndexCallback: (key) =>
+              key is ValueKey<(String, String)>
+              ? groupedIndex[key.value]
+              : null,
           itemBuilder: (context, index) {
             final (group, server) = groupedItems[index];
-            return group != null
-                ? _groupHeader(group, theme)
-                : _serverRow(server!, strings);
+            if (group != null) return _groupHeader(group, theme);
+            // Rows show observation ages too: refresh built rows on the
+            // minute pulse without rebuilding the page around them. The
+            // key stays on the direct sliver child for element reuse.
+            return ValueListenableBuilder<int>(
+              key: ValueKey((server!.id, server.configSha256)),
+              valueListenable: _agePulse,
+              builder: (context, _, _) => _serverRow(server, strings),
+            );
           },
         ),
         SliverToBoxAdapter(
