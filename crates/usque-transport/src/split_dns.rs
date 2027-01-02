@@ -3069,45 +3069,33 @@ pub(crate) mod tests {
             answering.connect(peer).await.unwrap();
             answering.send(&answer).await.unwrap();
         }));
-        let resolver = SplitDnsResolver {
-            tunnel_channel: None,
-            stream_dns: None,
-            assigned_ipv4: "172.16.0.2".parse().unwrap(),
-            assigned_ipv6: "2001:db8::2".parse().unwrap(),
-            tunnel_servers: Vec::new(),
-            final_exit: false,
-            final_tcp: None,
-            final_doh: None,
-            policy: Arc::new(policy()),
-            protector: crate::socket::noop_socket_protector(),
-            hints: Arc::default(),
-            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            service_tasks: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            quality: Default::default(),
-            direct_queue: None,
-            answers: Arc::default(),
-            direct_health: Arc::default(),
-            tunnel_health: Arc::default(),
-            tunnel_tcp_health: Arc::default(),
-            tunnel_auto_health: Arc::default(),
-        };
+        struct Resolvers([SocketAddr; 2]);
+        #[async_trait::async_trait]
+        impl SocketProtector for Resolvers {
+            fn protect(&self, _: SocketHandle) -> Result<(), String> {
+                Ok(())
+            }
+            fn physical_dns_servers(&self) -> Vec<SocketAddr> {
+                self.0.to_vec()
+            }
+        }
+        let protector = Resolvers(servers);
+        let health = crate::final_dns::DnsServerHealth::default();
         let wire = query(61, "backup.test");
-        let parsed = parse_query(&wire).unwrap();
         let started = Instant::now();
-        let response = resolver
-            .query_servers(
-                &wire,
-                &parsed,
-                QueryTransport::Udp,
-                &servers,
-                QueryContext {
-                    route: QueryRoute::Direct,
-                    deadline: tokio::time::Instant::now() + DNS_TIMEOUT,
-                },
-                Some(&resolver.direct_health),
-            )
-            .await
-            .expect("backup server must be tried within the budget");
+        let response = physical::query(
+            &protector,
+            &wire,
+            QueryTransport::Udp,
+            DirectDnsQueryContext {
+                network_generation: 0,
+                deadline: tokio::time::Instant::now() + DNS_TIMEOUT,
+            },
+            None,
+            Some(&health),
+        )
+        .await
+        .expect("backup server must be tried within the budget");
         assert_eq!(read_u16(&response, 6).unwrap(), 1);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -3155,6 +3143,11 @@ pub(crate) mod tests {
             service_tasks: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             quality: NetworkQualityTelemetry::default(),
             direct_queue: None,
+            answers: Arc::default(),
+            direct_health: Arc::default(),
+            tunnel_health: Arc::default(),
+            tunnel_tcp_health: Arc::default(),
+            tunnel_auto_health: Arc::default(),
         };
         let request = query(33, "printer.home.arpa");
         let lookup = resolver.handle(&request, QueryTransport::Udp);
@@ -5357,6 +5350,7 @@ pub(crate) mod tests {
             final_exit: false,
             final_tcp: None,
             final_doh: None,
+            tunnel_families: TunnelFamilies::DUAL_STACK,
             policy: Arc::new(GeoDirectPolicy::disabled()),
             protector: Arc::new(LocalDnsProtector {
                 server: SocketAddr::new(server_ip.into(), 53),

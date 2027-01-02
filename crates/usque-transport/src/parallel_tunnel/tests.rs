@@ -834,7 +834,7 @@ async fn blocked_member_allows_an_unrelated_later_batch() {
 async fn delayed_lane_uses_live_families_and_skips_abandoned_submissions() {
     let (tunnel, mut peer) = crate::h3::regression_tests::scripted_tunnel();
     let (send, _receive, driver, _control) = tunnel.into_parts();
-    let sends = [MasqueSendHalf::Http3(send)];
+    let sends = [Some(MasqueSendHalf::Http3(send))];
     let mut router = FlowRouter::new(1);
     let path = RuntimePath {
         transport: Transport::Http3,
@@ -851,7 +851,7 @@ async fn delayed_lane_uses_live_families_and_skips_abandoned_submissions() {
             completion,
         };
         (
-            vec![prepare_batch(1, &mut router, request, path).unwrap()],
+            vec![prepare_batch(1, &mut router, &[true], request, path)],
             response,
         )
     };
@@ -865,7 +865,7 @@ async fn delayed_lane_uses_live_families_and_skips_abandoned_submissions() {
     ));
     let live_path = move || {
         allowed_families(
-            [rx.borrow().clone()],
+            [&*rx.borrow()],
             path.transport,
             path.endpoint_family,
             addresses,
@@ -886,7 +886,7 @@ async fn delayed_lane_uses_live_families_and_skips_abandoned_submissions() {
     // Occupy the member queue, then revoke eligibility while the next lane
     // has started but is still waiting on the channel reservation.
     for withdraw in [true, false] {
-        let mut first = sends[0].start_owned_batch(PacketBatch::single(Bytes::from(packet(50100))));
+        let mut first = sends[0].as_ref().unwrap().start_owned_batch(PacketBatch::single(Bytes::from(packet(50100))));
         poll_fn(|cx| {
             assert!(first.as_mut().poll(cx).is_pending());
             Poll::Ready(())
