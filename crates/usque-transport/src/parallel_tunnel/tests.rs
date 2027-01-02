@@ -871,17 +871,13 @@ async fn delayed_lane_uses_live_families_and_skips_abandoned_submissions() {
             addresses,
         )
     };
-    poll_fn(|cx| poll_pending(&mut batch, &sends, &live_path, cx))
-        .await
-        .unwrap();
+    poll_fn(|cx| poll_pending(&mut batch, &sends, &live_path, cx)).await;
     assert_eq!(response.await.unwrap().unwrap().accepted_bytes, 0);
     assert!(peer.take_outgoing().is_none());
     state.send_replace(control_for(path, addresses));
     let (mut abandoned, response) = enqueue();
     drop(response);
-    poll_fn(|cx| poll_pending(&mut abandoned, &sends, &live_path, cx))
-        .await
-        .unwrap();
+    poll_fn(|cx| poll_pending(&mut abandoned, &sends, &live_path, cx)).await;
     assert!(peer.take_outgoing().is_none());
     // Occupy the member queue, then revoke eligibility while the next lane
     // has started but is still waiting on the channel reservation.
@@ -918,7 +914,6 @@ async fn delayed_lane_uses_live_families_and_skips_abandoned_submissions() {
             poll_fn(|cx| poll_pending(&mut waiting, &sends, &live_path, cx)),
         )
         .await
-        .unwrap()
         .unwrap();
         if let Some(reply) = reply {
             assert_eq!(reply.await.unwrap().unwrap().accepted_bytes, 0);
